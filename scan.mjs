@@ -1,4 +1,4 @@
-// Bounty scanner: finds fresh, low-competition, Python-friendly paid issues.
+// Bounty scanner: GitHub + Superteam Earn + Gibwork.
 // Usage: node scan.mjs [--json]
 // Env: GITHUB_TOKEN (optional, raises rate limits), DAYS (default 14)
 import fs from "node:fs";
@@ -21,6 +21,14 @@ async function gh(url) {
   return r.json();
 }
 
+async function getJson(url) {
+  const r = await fetch(url, {
+    headers: { Accept: "application/json", "User-Agent": "bounty-hunter" }
+  });
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  return r.json();
+}
+
 function rewardOf(text) {
   let max = 0;
   for (const m of text.matchAll(/\$\s?([\d][\d,]*(?:\.\d+)?)/g)) {
@@ -36,10 +44,15 @@ function rewardOf(text) {
 
 const NOISE = /answer the \d+ linked question|credits?\b|suggestion #\d+|invite:|reciprocal|follow back/i;
 const MIRROR = /bounty-plaza|not reviewed on this mirror|automated ci conformance mirror/i;
+const JUNK = /ops digest|global tech briefing|new in-scope|bug bounty programme|bug bounty program|program\(s\) added|still works\?|dream cycle|security-adversarial/i;
+const MAX_REWARD = 10000;
 
+// ---------- GitHub ----------
 const queries = [
   `label:bounty state:open is:issue created:>${since} comments:<6`,
-  `"bounty" in:title state:open is:issue created:>${since} comments:<6`
+  `"bounty" in:title state:open is:issue created:>${since} comments:<6`,
+  `"/bounty" in:body state:open is:issue created:>${since} comments:<6`,
+  `"/reward" in:body state:open is:issue created:>${since} comments:<6`
 ];
 
 const found = new Map();
@@ -50,14 +63,17 @@ for (const q of queries) {
     for (const i of j.items || []) {
       const repo = i.repository_url.split("/repos/")[1];
       if (!found.has(i.html_url)) {
+        const rawReward = rewardOf(`${i.title}\n${i.body || ""}`);
         found.set(i.html_url, {
+          platform: "GitHub",
           title: i.title,
           repo,
           url: i.html_url,
           comments: i.comments,
           created: i.created_at.slice(0, 10),
           labels: i.labels.map((l) => l.name),
-          reward: rewardOf(`${i.title}\n${i.body || ""}`)
+          reward: rawReward > MAX_REWARD ? 0 : rawReward,
+          suspicious: rawReward > MAX_REWARD
         });
       }
     }
@@ -67,7 +83,11 @@ for (const q of queries) {
 }
 
 const issues = [...found.values()].filter(
-  (i) => !NOISE.test(i.title) && !MIRROR.test(`${i.repo} ${i.title}`)
+  (i) =>
+    !NOISE.test(i.title) &&
+    !MIRROR.test(`${i.repo} ${i.title}`) &&
+    !JUNK.test(i.title) &&
+    !(i.reward === 0 && /bug bounty/i.test(i.title))
 );
 
 // repo metadata (language, stars) with a small on-disk cache
@@ -109,15 +129,64 @@ fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2));
 
 for (const i of issues) Object.assign(i, meta[i.repo] || {});
 
+// ---------- Superteam Earn ----------
+const platform = [];
+try {
+  const st = await getJson("https://earn.superteam.fun/api/listings?status=open&limit=100");
+  for (const x of st) {
+    platform.push({
+      platform: "Superteam",
+      title: String(x.title || "").replace(/\s+/g, " "),
+      repo: x.sponsor?.name || "Superteam",
+      url: `https://earn.superteam.fun/listing/${x.slug}`,
+      comments: 0,
+      created: "",
+      deadline: x.deadline ? x.deadline.slice(0, 10) : "",
+      labels: [x.type, x.token, x.agentAccess].filter(Boolean),
+      reward: Number(x.rewardAmount) || 0,
+      token: x.token || "",
+      lang: "",
+      stars: 0
+    });
+  }
+} catch (e) {
+  console.error(`superteam failed: ${e.message}`);
+}
+
+// ---------- Gibwork ----------
+try {
+  const g = await getJson("https://gib.work/api/explore");
+  for (const b of g.results || []) {
+    platform.push({
+      platform: "Gibwork",
+      title: String(b.title || "").replace(/\s+/g, " "),
+      repo: "Gibwork",
+      url: `https://gib.work/bounties/${b.id}`,
+      comments: 0,
+      created: "",
+      deadline: b.deadline ? b.deadline.slice(0, 10) : "",
+      labels: b.tags || [],
+      reward: 0,
+      token: b.asset?.symbol || "",
+      lang: "",
+      stars: 0
+    });
+  }
+} catch (e) {
+  console.error(`gibwork failed: ${e.message}`);
+}
+
+// ---------- score ----------
 const now = Date.now();
+
 const scored = issues
   .filter((i) => {
-    const isPython =
-      i.lang === "Python" || /python|pytest|django|fastapi|flask/i.test(`${i.title}`);
-    // unknown language (rate-limited metadata) is allowed only when funded
-    const langOk = isPython || !i.lang;
-    const serious = i.reward >= 20 || (i.stars || 0) >= 100;
-    return langOk && serious;
+    const bountyish =
+      i.reward >= 20 ||
+      /bounty/i.test(i.title) ||
+      (i.labels || []).some((l) => /bounty/i.test(l));
+    const trusted = (i.stars || 0) >= 3 || i.reward >= 100;
+    return bountyish && trusted;
   })
   .map((i) => {
     const ageDays = Math.round((now - Date.parse(i.created)) / 864e5);
@@ -130,16 +199,33 @@ const scored = issues
   })
   .sort((a, b) => b.score - a.score);
 
-// one entry per repo; low-trust repos otherwise flood the digest
+const platformScored = platform
+  .filter((p) => (p.deadline ? Date.parse(p.deadline) > now - 864e5 : true))
+  .map((p) => {
+    const daysLeft = p.deadline
+      ? Math.max(0, Math.round((Date.parse(p.deadline) - now) / 864e5))
+      : 30;
+    const score =
+      Math.min(p.reward, 1000) / 10 +
+      (p.reward ? 10 : 0) +
+      Math.max(0, 14 - daysLeft) / 2 +
+      5;
+    return { ...p, daysLeft, score: Math.round(score) };
+  })
+  .sort((a, b) => b.score - a.score);
+
+// one GitHub entry per repo; low-trust repos otherwise flood the digest
 const repoCount = new Map();
 for (const i of scored) repoCount.set(i.repo, (repoCount.get(i.repo) || 0) + 1);
 const seenRepos = new Set();
-const deduped = scored.filter((i) => {
+const githubDeduped = scored.filter((i) => {
   if (seenRepos.has(i.repo)) return false;
   seenRepos.add(i.repo);
   i.moreFromRepo = repoCount.get(i.repo) - 1;
   return true;
 });
+
+const deduped = [...githubDeduped, ...platformScored].sort((a, b) => b.score - a.score);
 
 if (asJson) {
   console.log(JSON.stringify(deduped, null, 2));
@@ -147,16 +233,21 @@ if (asJson) {
   const stamp = new Date().toISOString().slice(0, 10);
   const lines = [];
   lines.push(`# Bounty digest - ${stamp}`);
-  lines.push(`Window: last ${days} days. Python-friendly, funded or popular.`);
+  lines.push(`Window: last ${days} days. GitHub + Superteam + Gibwork.`);
   lines.push("");
   if (!deduped.length) lines.push("Nothing matched. Widen DAYS or lower filters.");
   for (const i of deduped) {
-    lines.push(
-      `## [${i.reward ? "$" + i.reward : "?"}] ${i.title}`.replace(/\n/g, " ")
-    );
-    lines.push(
-      `- repo: \`${i.repo}\` (${i.lang || "?"}, ${i.stars ?? "?"} stars) | created ${i.created} (${i.ageDays}d ago) | ${i.comments} comments | score ${i.score}`
-    );
+    const money = i.reward ? "$" + i.reward : "?";
+    lines.push(`## [${money}] ${i.title}`.replace(/\n/g, " "));
+    if (i.platform === "GitHub") {
+      lines.push(
+        `- GitHub: \`${i.repo}\` (${i.lang || "?"}, ${i.stars ?? "?"} stars) | created ${i.created} (${i.ageDays}d ago) | ${i.comments} comments | score ${i.score}`
+      );
+    } else {
+      lines.push(
+        `- ${i.platform}: ${i.repo} | deadline ${i.deadline || "?"} (${i.daysLeft}d left) | ${i.token || "?"} | ${i.labels.join(", ")} | score ${i.score}`
+      );
+    }
     if (i.moreFromRepo) lines.push(`- (+${i.moreFromRepo} more open from this repo)`);
     lines.push(`- ${i.url}`);
     lines.push("");
@@ -166,5 +257,5 @@ if (asJson) {
   const dir = path.join(process.cwd(), "digests");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${stamp}.md`), out);
-  console.error(`\nSaved: ${path.join(dir, `${stamp}.md`)} (${deduped.length} repos)`);
+  console.error(`\nSaved: ${path.join(dir, `${stamp}.md`)} (${deduped.length} entries)`);
 }
