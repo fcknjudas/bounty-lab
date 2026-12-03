@@ -1,0 +1,3 @@
+.cache/
+digests/*.log
+node_modules/
