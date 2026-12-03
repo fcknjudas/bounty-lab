@@ -130,22 +130,34 @@ const scored = issues
   })
   .sort((a, b) => b.score - a.score);
 
+// one entry per repo; low-trust repos otherwise flood the digest
+const repoCount = new Map();
+for (const i of scored) repoCount.set(i.repo, (repoCount.get(i.repo) || 0) + 1);
+const seenRepos = new Set();
+const deduped = scored.filter((i) => {
+  if (seenRepos.has(i.repo)) return false;
+  seenRepos.add(i.repo);
+  i.moreFromRepo = repoCount.get(i.repo) - 1;
+  return true;
+});
+
 if (asJson) {
-  console.log(JSON.stringify(scored, null, 2));
+  console.log(JSON.stringify(deduped, null, 2));
 } else {
   const stamp = new Date().toISOString().slice(0, 10);
   const lines = [];
   lines.push(`# Bounty digest - ${stamp}`);
   lines.push(`Window: last ${days} days. Python-friendly, funded or popular.`);
   lines.push("");
-  if (!scored.length) lines.push("Nothing matched. Widen DAYS or lower filters.");
-  for (const i of scored) {
+  if (!deduped.length) lines.push("Nothing matched. Widen DAYS or lower filters.");
+  for (const i of deduped) {
     lines.push(
       `## [${i.reward ? "$" + i.reward : "?"}] ${i.title}`.replace(/\n/g, " ")
     );
     lines.push(
       `- repo: \`${i.repo}\` (${i.lang || "?"}, ${i.stars ?? "?"} stars) | created ${i.created} (${i.ageDays}d ago) | ${i.comments} comments | score ${i.score}`
     );
+    if (i.moreFromRepo) lines.push(`- (+${i.moreFromRepo} more open from this repo)`);
     lines.push(`- ${i.url}`);
     lines.push("");
   }
@@ -154,5 +166,5 @@ if (asJson) {
   const dir = path.join(process.cwd(), "digests");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${stamp}.md`), out);
-  console.error(`\nSaved: ${path.join(dir, `${stamp}.md`)} (${scored.length} issues)`);
+  console.error(`\nSaved: ${path.join(dir, `${stamp}.md`)} (${deduped.length} repos)`);
 }
